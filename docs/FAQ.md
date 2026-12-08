@@ -38,14 +38,22 @@ adb shell "am force-stop app.lawnchair; input keyevent KEYCODE_HOME"
 
 对，这两个 prop 不持久。
 
-它们在 `/dev/props` 里，不是 `persist.*` 前缀，所以重启即回 ROM 默认值。必须靠 `service.d` 开机重跑：
+它们不是 `persist.*` 前缀（`getprop | grep nemud` 里没有持久化属性），所以重启即回 ROM 出厂值（`engine=MUMU15` / `fchannel=nochannel-mumu12`）。实际存储在 Android 标准的 `/dev/__properties__/`，**不是某个 `/dev/props` 文件**——早期文档写错过，那个路径不存在。值由 `/system/bin/nemuhotd` 和 ROM 里的 Lawnchair / SystemUI 在启动时设置。
+
+必须靠两个开机入口重跑（缺一个就会出现「重启后先闪一下搜索栏」）：
 
 ```bash
+adb push android/mumu-ad-clean.sh /data/adb/
+adb push android/00-mumu-ad-early.sh /data/adb/post-fs-data.d/
 adb push android/99-mumu-ad-clean.sh /data/adb/service.d/
-adb shell "chmod 755 /data/adb/service.d/99-mumu-ad-clean.sh"
+adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/post-fs-data.d/00-mumu-ad-early.sh /data/adb/service.d/99-mumu-ad-clean.sh"
 ```
 
 **这一步不是可选优化**——不做的话每次重启桌面大图弹窗都会回来。
+
+### 为什么只放 service.d 不够
+
+`launcher` 比 `service.d` 早 14 秒起来。只放 `service.d` 的话，桌面已经按 ROM 默认引擎 `MUMU15` 把顶部搜索栏轮播画完了，脚本之后设完 prop 再 `am force-stop` 重建一遍桌面 —— 看到的现象就是「先弹一条搜索栏广告，等几十秒自己没了」。`post-fs-data.d` 的早期脚本在 launcher 启动前 5 秒就设好 prop，桌面第一次绘制就干净。详见 README「开机自动跑」。
 
 ---
 
@@ -59,6 +67,8 @@ adb shell "chmod 755 /data/adb/service.d/99-mumu-ad-clean.sh"
 | 屏幕中间弹出窗口 / 右下角浮层 | **`com.mumu.acc`（UU 加速器）** | 见下 |
 | **桌面正中「无限大」大图 + 顶部搜索栏轮播** | **Lawnchair 自己画的** | `setprop` 两个 prop，见上 |
 | 宿主机 MuMu 窗口右下角弹窗 | 宿主 `programAds.json` | `windows/去广告.bat` |
+
+第三行有个容易误解的变体：**如果你看到的是「重启后先有一条搜索栏广告，等几十秒自己没了」，那不是广告有超时，是开机脚本晚了一步**——`service.d` 比桌面晚 14 秒，桌面先按默认值画了一遍，脚本设完 prop 再 `force-stop` 重建才去掉。装 `post-fs-data.d` 的早期脚本即可，详见上面「为什么只放 service.d 不够」。
 
 第二种是独立的包，**禁商店对它没有任何影响**。它是 ROM 预装的 priv-app，`SYSTEM_ALERT_WINDOW` 被系统预授予为 `granted=true`，开机收到 `com.mumu.action.LAUNCH_ACC_SERVICE_SILENTLY` 就起 `AccService` 弹窗，日志里会写：
 

@@ -327,29 +327,67 @@ adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh apply"
 
 ```bash
 adb push android/mumu-ad-clean.sh /data/adb/
+adb push android/00-mumu-ad-early.sh /data/adb/post-fs-data.d/
 adb push android/99-mumu-ad-clean.sh /data/adb/service.d/
-adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mumu-ad-clean.sh"
+adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/post-fs-data.d/00-mumu-ad-early.sh /data/adb/service.d/99-mumu-ad-clean.sh"
 ```
 
-重启后 `service.d` 会在开机完成 + 12 秒延迟后自动 `apply`。
+两个入口分工，缺一个就会出现「开机先闪一下搜索栏」：
 
-> 开机自愈这步是**必需的**，不是可选优化。`nemud.player_engine` / `nemud.player_fchannel` 都不持久（在 `/dev/props` 里），重启模拟器就回 ROM 默认值，桌面大图弹窗会回来。靠 `service.d` 每次开机重设。
->
-> **怎么确认它真的部署上了**（我自己踩过）：`ls /data/adb/service.d/` 必须看得到 `99-mumu-ad-clean.sh`。
-> 我第一次部署时把它推成了 `/data/adb/99-mumu-ad-clean.sh`（少了 `service.d/` 这一层），
-> 而当时恰好有一个实验脚本在 `service.d` 里顺手 `setprop`，于是「重启后广告没了」——
-> 看起来生效，其实是一段临时脚本在顶。实验脚本一删，广告就回来了。
-> 判断依据只有两个：`service.d` 里有这个文件 + 日志里有 `[boot] applied via /data/adb/mumu-ad-clean.sh`。
+| 脚本 | 目录 | 什么时候跑 | 干什么 |
+|---|---|---|---|
+| `00-mumu-ad-early.sh` | `post-fs-data.d/` | launcher 启动**前**约 4 秒 | 只 `setprop` 两个 `nemud.player_*` |
+| `99-mumu-ad-clean.sh` | `service.d/` | 开机完成 + 12 秒 | 禁组件、appops、删 widget（这阶段 `pm`/`sqlite3` 才可用） |
 
-日志：`/data/local/tmp/mumu_ad_clean.log`
+> 开机自愈这步是**必需的**，不是可选优化。`nemud.player_engine` / `nemud.player_fchannel` 都不是 `persist.*` 前缀，重启模拟器就回 ROM 出厂值（`engine=MUMU15` / `fchannel=nochannel-mumu12`），桌面大图弹窗会回来。
+> 实际存储在 Android 标准的 `/dev/__properties__/`，不是某个 `/dev/props` 文件（早期文档写错过，那个路径不存在）。
 
-> **本机的 `service.d` 会把脚本跑两遍**（实测日志每行出现两次）。`apply` 幂等，跑两遍不会坏，但会白 force-stop 两次桌面、多删一轮 widget。所以 `99-mumu-ad-clean.sh` 里用 `mkdir` 的原子性做了单实例锁，第二个实例打印 `another instance is running (lock held), skip` 后直接退出。锁在 `trap EXIT` 里释放，陈旧锁（pid 已不存在）会自动回收。
+**为什么必须两个脚本，只放 `service.d` 不行**（实测时序，MuMu 12 / Android 15）：
+
+```
+21:25:54.0    post-fs-data.d 跑（uptime≈3s）
+21:25:58.975  launcher 进程启动 —— 此刻读 nemud.player_engine
+21:26:01.270  Boot is finished
+21:26:13.780  service.d 才设 prop（等 boot_completed + sleep 12）
+```
+
+`launcher` 比 `service.d` 早 **14 秒**。只装 `service.d` 的话，桌面已经按 ROM 默认引擎 `MUMU15` 把顶部搜索栏轮播画出来了，之后脚本设完 prop 再 `am force-stop` 重建一遍桌面。肉眼看到的就是**「重启后先弹一条搜索栏广告，等几十秒自己没了」**——很容易被误认为广告有超时机制，其实是脚本迟到后补救重建。
+
+装了 `post-fs-data.d` 的早期脚本后，桌面第一次绘制就是无广告状态，`apply` 里的 `NEED_LAUNCHER_RESTART` 判定为 0，不再多余地 force-stop，桌面也不会闪一下重排。
+
+**怎么确认三个文件都到位了**：
+
+```bash
+adb shell "ls -l /data/adb/mumu-ad-clean.sh /data/adb/post-fs-data.d/00-mumu-ad-early.sh /data/adb/service.d/99-mumu-ad-clean.sh"
+```
+
+日志有两份：
+
+```bash
+adb shell "cat /data/local/tmp/mumu_ad_early.log"   # 早期脚本：只记 prop 前后值
+adb shell "cat /data/local/tmp/mumu_ad_clean.log"   # 主脚本：记每一步结果
+```
+
+早期日志正常长这样（`uptime` 必须小于 5，`boot_completed` 必须是空）：
+
+```
+[2026-12-08 21:25:54] [early] start uptime=3.05 boot_completed=[]
+[2026-12-08 21:25:54] [early] before engine=[MUMU15] fchannel=[nochannel-mumu12]
+[2026-12-08 21:25:54] [early] after engine=[WOAPRO] fchannel=[yx1999]
+[2026-12-08 21:25:54] [early] done uptime=3.09
+```
+
+如果 `boot_completed` 已经有值 `1`，说明这个脚本被放到了 `service.d` 而没放 `post-fs-data.d`，早期执行的意义就没了。
+
+> **本机的 `service.d` 会把脚本跑两遍**（实测日志每行出现两次）。`apply` 幂等，跑两遍不会坏。所以两个入口都用 `mkdir` 的原子性做了单实例锁，第二个实例直接退出。
 
 ---
 
 ## 交给 AI 帮你跑（给不会用命令行的人）
 
 不打算自己敲命令的话，可以把仓库地址直接丢给 AI（Claude Code、Cursor、DSH 之类能开终端的都行），让它代劳。下面这段可以整段复制过去：
+
+> 直接复制下面这个代码块里的全部内容，粘贴给 AI。第一行是仓库地址，AI 会自己点开 README 照着做。填一下你的 MuMu 版本更好，不填也行。
 
 ```
 帮我装这个：https://github.com/bdhxy123/mumu-ad-free
@@ -362,9 +400,14 @@ adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mumu-ad-c
 3. 确认 adb shell id 是 uid=0(root)。如果只是 uid=2000(shell)，
    先去 MuMu 设置里打开「Root 权限」，再重启模拟器，然后重来第 3 步
 4. 跑 apply，把完整输出贴给我
-5. 按 README 里「开机自动跑」那一节部署 service.d，
-   并确认 ls /data/adb/service.d/ 里能看到 99-mumu-ad-clean.sh
+5. 按 README 里「开机自动跑」那一节部署三个文件，两个目录都要：
+   /data/adb/mumu-ad-clean.sh
+   /data/adb/post-fs-data.d/00-mumu-ad-early.sh
+   /data/adb/service.d/99-mumu-ad-clean.sh
+   并确认 ls -l 三个都在
 6. 重启模拟器，等 3 分钟，然后截图桌面顶部给我看
+7. 贴 /data/local/tmp/mumu_ad_early.log 给我，
+   我要看 boot_completed 是不是空的（空的才对）
 ```
 
 **这套东西对 AI 的难度，实话实说：**
@@ -381,10 +424,12 @@ adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mumu-ad-c
 所以要么让 AI 拍满 3 分钟取多帧，要么自己肉眼盯着看够 3 分钟。
 我在 `docs/实测记录.md` 里专门写了一节讲这个坑，可以叫 AI 先读那一节再动手。
 
+还有一个相邻的坑：**"等了三十秒广告自己没了"也不等于成功**。如果只装了 `service.d` 没装 `post-fs-data.d`，那个"自己没了"是脚本迟到后 `force-stop` 重建桌面造成的（详见「开机自动跑」）。真正的成功标准是**桌面顶部从一开始就没有搜索栏**，不是"等一会儿会消失"。判断方法看 `mumu_ad_early.log` 里的 `boot_completed` 是不是空。
+
 **别人装完一定能得到和我一样的效果吗**——不一定，取决于三件事：
 
 1. **MuMu 版本**。我只在 `6.8.11.0 / Android 15 (SDK 35)` 上验证过。`WOAPRO`、`yx1999` 是厂商内部值，换版本可能改。
-2. **root 方案**。我用的是 MuMu 自带 root。脚本依赖 `service.d` 开机自愈，这需要真 root（Magisk / KernelSU 的 `service.d`，或 MuMu 自带 root 的等价机制）。**发现 `service.d` 里放了脚本却没被执行过，说明这条链路不通**——判断方法是看日志里有没有 `[boot] applied via`。
+2. **root 方案**。我用的是 MuMu 自带 root。脚本依赖 `post-fs-data.d` + `service.d` 开机自愈，这需要真 root（Magisk / KernelSU，或 MuMu 自带 root 的等价机制）。**发现目录里放了脚本却没被执行过，说明这条链路不通**——判断方法是看两份日志里有没有 `[early] start` 和 `[boot] applied via`。
 3. **有没有别的渠道包**。包名默认 `com.mumu.store`，渠道包不同要改脚本顶部 `PKG=`。
 
 装完先跑 `status`，输出里 `player_engine` 和 `player_fchannel` 不是 `WOAPRO` / `yx1999`，就说明没成功，别急着下结论。
@@ -433,6 +478,7 @@ mCurrentFocus=Window{... com.mumu.store/com.mumu.store.MainActivity}
 mumu-ad-free/
 ├── android/
 │   ├── mumu-ad-clean.sh         主脚本，支持 apply / revert / status
+│   ├── 00-mumu-ad-early.sh      开机最早阶段只 setprop，放 /data/adb/post-fs-data.d/
 │   └── 99-mumu-ad-clean.sh      开机自愈入口，放 /data/adb/service.d/
 ├── windows/
 │   ├── mumu-ads.ps1             宿主机清理 + 调用 Android 侧
@@ -448,7 +494,7 @@ mumu-ad-free/
 ## 已知限制
 
 - **通知栏广告挡不住**。`POST_NOTIFICATION` 被系统 `SYSTEM_FIXED` 锁死，`appops set` 读回仍是 `allow`，`pm revoke` 无效。`cmd notification` 也没有关闭渠道的子命令。所以商店自己发的下载进度通知会在。
-- **两个 `nemud.player_*` prop 都不持久**。它们在 `/dev/props` 里，重启模拟器回到 ROM 默认值。靠 `service.d` 开机自动重设，卸掉那个脚本广告就回来。
+- **两个 `nemud.player_*` prop 都不持久**。它们不是 `persist.*` 前缀，重启模拟器回到 ROM 出厂值（`engine=MUMU15` / `fchannel=nochannel-mumu12`）。靠 `post-fs-data.d` + `service.d` 两个入口开机自动重设，卸掉脚本广告就回来。
 - **`WOAPRO` / `yx1999` 是厂商内部值**，MuMu 换版本后可能改。改了就只剩「去掉 widget、去掉悬浮窗、去掉开屏图」这些，桌面大图弹窗会回来。
 - **桌面数据库路径写死了 Lawnchair**（`app.lawnchair`）。换第三方桌面的用户，第 4 步会跳过（脚本会提示）。
 - **渠道包可能不同**。包名默认 `com.mumu.store`，改 `mumu-ad-clean.sh` 顶部 `PKG=` 一行即可。

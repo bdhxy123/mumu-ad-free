@@ -28,6 +28,10 @@ param(
 $ErrorActionPreference = 'Continue'
 $Host.UI.RawUI.WindowTitle = 'MuMu 去广告'
 
+# 标记桌面数据库是否被改过（改过就必须 force-stop 桌面，否则改动会被内存里的
+# 缓存覆盖回去）。
+$script:LauncherDirty = $false
+
 function Say($m, $c = 'Gray') { Write-Host $m -ForegroundColor $c }
 function Ok($m)  { Write-Host "  [OK] $m" -ForegroundColor Green }
 function Bad($m) { Write-Host "  [!!] $m" -ForegroundColor Yellow }
@@ -152,7 +156,9 @@ if ($Uninstall) {
 
     Write-Host ''
     Say '回滚完成。' Green
-    Say '如果还留着 Android 侧的组件禁用，在模拟器里跑 android/99-mumu-ad-clean.sh -u' DarkGray
+    Say 'Android 侧的组件禁用/开机自愈脚本还在模拟器里，需要的话跑：' DarkGray
+    Say '  adb shell "sh /data/adb/mumu-ad-clean.sh revert"' DarkGray
+    Say '  adb shell "rm -f /data/adb/post-fs-data.d/00-mumu-ad-early.sh /data/adb/service.d/99-mumu-ad-clean.sh"' DarkGray
     Write-Host ''
     Read-Host '按回车退出'
     exit 0
@@ -168,7 +174,7 @@ Say ''
 Say '处理范围：开屏广告 / 桌面广告块 / 右下角弹窗 / 广告域名' DarkGray
 Say '保留范围：游戏中心可正常打开、搜索、下载、安装' DarkGray
 
-Step '0/6  定位 MuMu'
+Step '0/8  定位 MuMu'
 $installDir = Find-MuMu
 if (-not $installDir) {
     Bad '没找到 MuMu 安装目录'
@@ -217,7 +223,7 @@ if (-not $adb) {
 }
 
 # ------------------------------------------------------------
-Step '1/6  清理开屏广告'
+Step '1/8  清理开屏广告'
 # ------------------------------------------------------------
 # 开屏广告由 imageManager.json 索引 + 同目录的图片缓存组成。
 # 清成空数组并设只读，客户端写不进去就不会再挂横幅。
@@ -245,7 +251,7 @@ if (Test-Path -LiteralPath $imgDir) {
 }
 
 # ------------------------------------------------------------
-Step '2/6  清理右下角推广弹窗'
+Step '2/8  清理右下角推广弹窗'
 # ------------------------------------------------------------
 # programAds.json 里存着广告图 URL。只清 JSON 不够——
 # 客户端下次联网会把图和内容一起拉回来，所以还要配合第 6 步的 hosts。
@@ -277,7 +283,7 @@ if (Test-Path -LiteralPath $adsDir) {
 }
 
 # ------------------------------------------------------------
-Step '3/6  连接模拟器'
+Step '3/8  连接模拟器'
 # ------------------------------------------------------------
 $connected = $false
 if (Test-Path -LiteralPath $adb) {
@@ -314,7 +320,7 @@ if (-not $connected) {
 
 # ------------------------------------------------------------
 if ($connected) {
-    Step '4/6  获取 root'
+    Step '4/8  获取 root'
     & $adb -s $dev root 2>&1 | Out-Null
     Start-Sleep -Seconds 2
     & $adb connect $dev 2>&1 | Out-Null
@@ -323,7 +329,7 @@ if ($connected) {
     else { Bad 'root 没拿到，后面两步会失败（需要 KernelSU/Magisk）' }
 
     # --------------------------------------------------------
-    Step '5/6  禁用桌面广告组件 + 摘掉弹窗能力'
+    Step '5/8  禁用桌面广告组件 + 摘掉弹窗能力'
     # --------------------------------------------------------
     # 四个 AppWidgetProvider = 桌面广告块的四个来源，禁掉就不再刷新。
     $widgets = @(
@@ -350,37 +356,96 @@ if ($connected) {
     if ($chk -match 'ignore') { Ok '悬浮窗广告能力已摘掉' } else { Bad "appops 没生效: $chk" }
 
     # --------------------------------------------------------
-    Step '6a/6  清桌面残留图标'
+    Step '6/8  清桌面残留图标'
     # --------------------------------------------------------
     # 组件禁了只是不再更新，数据库里已有的条目还会显示成空白框。
     # 从 Lawnchair 的 favorites 表里删掉它们。
-    $dbPath = (& $adb -s $dev shell 'find /data -xdev -path "*/app.lawnchair/databases/launcher*.db" 2>/dev/null | head -n 1' 2>&1) -replace "`r", ''
-    if ($dbPath -and $dbPath -match 'launcher') {
+    #
+    # 【只删 widget 行（itemType=4）】
+    # 2026-12-08 踩过一次：原来还有一条
+    #   DELETE FROM favorites WHERE intent LIKE '%component=com.mumu.store%.MainActivity%'
+    # 会把商店自己的「游戏中心」启动图标一起删掉——那个图标的 intent 正好
+    # 就是 #Intent;...component=com.mumu.store/.MainActivity;end。
+    # 症状是开机后图标先出现、几秒后消失，用户以为商店被卸载了。
+    # 广告块是 AppWidget（itemType=4），图标是 itemType=0，用 appWidgetProvider
+    # 前缀匹配就足够，永远不要按 intent 匹配。
+    $dbPath = (& $adb -s $dev shell 'find /data -xdev -path "*/app.lawnchair/databases/launcher_*.db" 2>/dev/null | head -n 1' 2>&1) -replace "`r", ''
+    if ($dbPath -and $dbPath -match 'launcher_') {
         & $adb -s $dev pull $dbPath (Join-Path $BackupDir "launcher-$Stamp.db.bak") 2>&1 | Out-Null
         if (Test-Path (Join-Path $BackupDir "launcher-$Stamp.db.bak")) { Ok "桌面数据库已备份" }
 
-        & $adb -s $dev shell 'am force-stop app.lawnchair' 2>&1 | Out-Null
-        Start-Sleep -Seconds 1
-        & $adb -s $dev shell "sqlite3 $dbPath `"DELETE FROM favorites WHERE appWidgetProvider LIKE 'com.mumu.store/%';`"" 2>&1 | Out-Null
-        & $adb -s $dev shell "sqlite3 $dbPath `"DELETE FROM favorites WHERE intent LIKE '%component=com.mumu.store%.MainActivity%';`"" 2>&1 | Out-Null
-        Ok '残留图标已删除'
+        $adWidgetCount = (& $adb -s $dev shell "sqlite3 $dbPath `"SELECT COUNT(*) FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE 'com.mumu.store/%';`"" 2>&1) -replace "`r", ''
+        Write-Host "      待清广告块数量: $adWidgetCount" -ForegroundColor Gray
+        if ($adWidgetCount -and $adWidgetCount.Trim() -ne '0') {
+            & $adb -s $dev shell 'am force-stop app.lawnchair' 2>&1 | Out-Null
+            Start-Sleep -Seconds 1
+            & $adb -s $dev shell "sqlite3 $dbPath `"DELETE FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE 'com.mumu.store/%';`"" 2>&1 | Out-Null
+            Ok "残留广告块已删除（$($adWidgetCount.Trim()) 个），商店图标保留"
+            $script:LauncherDirty = $true
+        } else {
+            Ok '数据库里没有残留广告块，未改动'
+        }
     } else {
         Bad '没找到桌面数据库（桌面不是 Lawnchair？）'
     }
 
     # --------------------------------------------------------
-    Step '6b/6  隐藏顶部搜索栏并重启桌面'
+    Step '7/8  隐藏顶部搜索栏 + 部署开机自愈'
     # --------------------------------------------------------
+    # 搜索栏轮播由 nemud.player_engine 控制，fchannel 是备份手段。
+    # 两个都要设 —— 只设 engine 的话部分版本搜索栏还在。
     & $adb -s $dev shell 'setprop nemud.player_engine WOAPRO' 2>&1 | Out-Null
-    Ok '顶部搜索栏已隐藏'
+    & $adb -s $dev shell 'setprop nemud.player_fchannel yx1999' 2>&1 | Out-Null
+    $eng = (& $adb -s $dev shell 'getprop nemud.player_engine' 2>&1) -replace "`r", ''
+    $fch = (& $adb -s $dev shell 'getprop nemud.player_fchannel' 2>&1) -replace "`r", ''
+    if ($eng.Trim() -eq 'WOAPRO' -and $fch.Trim() -eq 'yx1999') {
+        Ok "engine=$($eng.Trim()) fchannel=$($fch.Trim())"
+    } else {
+        Bad "prop 没设上: engine=$($eng.Trim()) fchannel=$($fch.Trim())"
+    }
 
+    # 部署开机自愈（两个入口，缺一个会出现「开机先闪一下搜索栏」）
+    $scriptDir = Split-Path -Parent $PSCommandPath
+    $androidDir = Join-Path (Split-Path -Parent $scriptDir) 'android'
+    $deployed = 0
+    if (Test-Path $androidDir) {
+        foreach ($pair in @(
+            @{ Src = 'mumu-ad-clean.sh';      Dst = '/data/adb/mumu-ad-clean.sh' },
+            @{ Src = '00-mumu-ad-early.sh';   Dst = '/data/adb/post-fs-data.d/00-mumu-ad-early.sh' },
+            @{ Src = '99-mumu-ad-clean.sh';   Dst = '/data/adb/service.d/99-mumu-ad-clean.sh' }
+        )) {
+            $src = Join-Path $androidDir $pair.Src
+            if (-not (Test-Path $src)) { continue }
+            $dstDir = ($pair.Dst -replace '/[^/]+$', '')
+            & $adb -s $dev shell "mkdir -p $dstDir" 2>&1 | Out-Null
+            & $adb -s $dev push $src $pair.Dst 2>&1 | Out-Null
+            & $adb -s $dev shell "chmod 755 $($pair.Dst)" 2>&1 | Out-Null
+            # 换成 LF 行尾，Windows 的 CRLF 会让 sh 报错
+            & $adb -s $dev shell "sed -i 's/\r$//' $($pair.Dst)" 2>&1 | Out-Null
+            $deployed++
+        }
+        if ($deployed -eq 3) {
+            Ok '开机自愈已部署（post-fs-data.d + service.d）'
+        } else {
+            Bad "开机自愈只部署了 $deployed/3 个文件，检查 android/ 目录是否完整"
+        }
+    } else {
+        Bad "找不到 android/ 目录（预期: $androidDir），开机自愈未部署"
+    }
+
+    # prop 是「桌面启动时读一次」的，改完必须让 launcher 重新起一遍才生效。
+    # 只发 HOME 是不够的 —— 桌面进程没死，不会重新读 prop。
+    if ($script:LauncherDirty) {
+        & $adb -s $dev shell 'am force-stop app.lawnchair' 2>&1 | Out-Null
+        Start-Sleep -Seconds 1
+    }
     & $adb -s $dev shell 'input keyevent HOME' 2>&1 | Out-Null
     Start-Sleep -Seconds 2
-    Ok '桌面已重启'
+    Ok '桌面已重启，搜索栏应已消失（若仍在，等 15 秒让自愈脚本接管）'
 }
 
 # ------------------------------------------------------------
-Step '6/6  屏蔽统计域名'
+Step '8/8  屏蔽统计域名'
 # ------------------------------------------------------------
 # 【重要】只拦埋点，不拦 CDN。
 #

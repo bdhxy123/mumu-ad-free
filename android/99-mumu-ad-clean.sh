@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ============================================================
-# MuMu 模拟器去广告 · 开机自愈入口
+# MuMu 模拟器去广告 · 开机自愈入口（service.d 阶段）
 # ============================================================
 # 放在 /data/adb/service.d/ 下（KernelSU / Magisk 都会执行这里）。
 # 只做三件事：等开机完成 → 睡一会儿 → 调主脚本。
@@ -9,11 +9,28 @@
 #   sh /data/adb/mumu-ad-clean.sh apply
 #   sh /data/adb/mumu-ad-clean.sh revert
 #   sh /data/adb/mumu-ad-clean.sh status
+#
+# ------------------------------------------------------------
+# 和 00-mumu-ad-early.sh 的分工
+# ------------------------------------------------------------
+# post-fs-data.d/00-mumu-ad-early.sh 在 launcher 启动前 4 秒就把
+# nemud.player_* 设好了（实测 launcher 21:25:58 起，post-fs-data
+# 21:25:54 跑）。那个阶段 pm / sqlite3 / am 全都不可用，所以它只管
+# setprop。
+#
+# 本文件跑在 boot_completed + 12 秒之后，这时候包管理器才真正就绪，
+# 才能 pm disable / appops set / sqlite3 删 widget。
+#
+# 两者不重叠：prop 早就设好了，所以主脚本 apply 里的
+# NEED_LAUNCHER_RESTART 判定会是 0，不会多余地 force-stop 桌面。
+# 如果早期脚本没装，engine 还是 ROM 默认值，apply 会自己 force-stop
+# 补救 —— 也就是退回到旧行为，只是会看到一次桌面重排。
 # ============================================================
 
 MAIN=/data/adb/mumu-ad-clean.sh
 LOG=/data/local/tmp/mumu_ad_clean.log
 LOCK=/data/local/tmp/mumu_ad_clean.lock
+EARLY=/data/adb/post-fs-data.d/00-mumu-ad-early.sh
 
 log() { echo "[$(date '+%F %T')] [boot] $1" >> "$LOG"; }
 
@@ -48,6 +65,15 @@ echo $$ > "$LOCK/pid" 2>/dev/null
 trap 'rm -rf "$LOCK" 2>/dev/null' EXIT INT TERM
 
 # ---- 干活 --------------------------------------------------------
+# 先自检：早期脚本没装的话，这次开机 launcher 已经用 ROM 默认引擎
+# 画过搜索栏了，只能靠 apply 里的 force-stop 补救。日志里记一笔，
+# 方便看到「为什么这次桌面闪了一下」。
+if [ -f "$EARLY" ]; then
+    log "early script present"
+else
+    log "WARN $EARLY missing — launcher may have painted search bar with default engine"
+fi
+
 if [ -f "$MAIN" ]; then
     sh "$MAIN" apply
     log "applied via $MAIN"

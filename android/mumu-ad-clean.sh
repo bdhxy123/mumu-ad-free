@@ -57,8 +57,13 @@ RECEIVER=$PKG/.widget.receiver.WidgetOperateReceiver
 # 本脚本两个一起设，互为备份。这两个值是 MuMu 自家的「WOA / 合作渠道」标记，
 # 不是破解值——厂商服务端本来就会给这些渠道下发免广告配置。
 #
-# ⚠ 两个 prop 都在 /dev/props 里，重启后回到 ROM 默认值，必须每次开机重设。
-#    service.d 会在开机后自动跑本脚本，所以挂上就自动保持了。
+# ⚠ 两个 prop 都不是 persist.* 前缀（getprop 里没有持久化属性），重启后
+#    回到 ROM 默认值 —— 出厂 engine=MUMU15 / fchannel=nochannel-mumu12。
+#    实际存储是 Android 标准的 /dev/__properties__/，不是某个 /dev/props 文件
+#    （曾经写成 /dev/props，那是不存在的路径）。值由 /system/bin/nemuhotd
+#    和 ROM 里的 Lawnchair / SystemUI 在启动时设置。
+#    所以每次开机都必须重设 —— 由 post-fs-data.d 的 00-mumu-ad-early.sh
+#    （launcher 启动前）和 service.d 的本脚本（launcher 之后，兜底）共同保证。
 #
 # 另有一个干扰项必须知道：prefs 里的 mumu_startup_ad_record 记录了
 # {"ad_id":...,"ad_show_times":1}。它是「这个广告已经弹过几次」的账本，
@@ -128,6 +133,9 @@ do_apply() {
     log "=== apply start ==="
     require_root || log "continue as non-root, expect failures"
 
+    # 记下改之前的 engine，用来判断桌面是否需要重建（见 1.4）
+    _engine_before=$(getprop "$AD_ENGINE_PROP" 2>/dev/null)
+
     # 1. 干掉 MuMu 魔改 Lawnchair 自己画的启动广告
     #
     #    这是本项目最核心的一步，也是最后才找到的一步。
@@ -146,15 +154,37 @@ do_apply() {
     #      fchannel=yx1999 → 弹窗消失，searchAdListView 还在
     #    两个都设，互为备份；降级时至少还能盖住弹窗。
     setprop "$AD_ENGINE_PROP" "$AD_ENGINE_VALUE" 2>/dev/null
-    # 第一次 apply 时把 fchannel 原值存下来，revert 才知道还原成什么
+    # 第一次 apply 时把 fchannel 原值存下来，revert 才知道还原成什么。
+    # 已经是我们设的值时不要存 —— 否则多轮重启后会把 yx1999 当成原值。
     if [ ! -f "$ORIG_FCHANNEL_STASH" ]; then
-        getprop "$AD_FCHANNEL_PROP" > "$ORIG_FCHANNEL_STASH" 2>/dev/null
+        _cur_f=$(getprop "$AD_FCHANNEL_PROP" 2>/dev/null)
+        if [ -n "$_cur_f" ] && [ "$_cur_f" != "$AD_FCHANNEL_VALUE" ]; then
+            echo "$_cur_f" > "$ORIG_FCHANNEL_STASH" 2>/dev/null
+        fi
     fi
     ORIG_FCHANNEL=$(cat "$ORIG_FCHANNEL_STASH" 2>/dev/null)
     [ -z "$ORIG_FCHANNEL" ] && ORIG_FCHANNEL=nochannel-mumu12
     setprop "$AD_FCHANNEL_PROP" "$AD_FCHANNEL_VALUE" 2>/dev/null
     log "$AD_ENGINE_PROP -> $(getprop $AD_ENGINE_PROP)"
     log "$AD_FCHANNEL_PROP -> $(getprop $AD_FCHANNEL_PROP)"
+
+    # 1.4 判断桌面需不需要重建
+    #     prop 是「桌面启动时读一次」的，改完必须让 launcher 重新起一遍才生效。
+    #     但正常开机流程里，post-fs-data.d 的 00-mumu-ad-early.sh 已经在
+    #     launcher 启动前把值设好了（实测早 4 秒），这时桌面第一次绘制
+    #     就是无广告状态，再 force-stop 一次纯属多余 —— 还会让用户看到
+    #     桌面闪一下、图标重排。
+    #     只有两种情况需要重建：
+    #       a) 手动跑 apply（桌面已在运行，读的是旧值）
+    #       b) 早期脚本没装或被跳过（launcher 用了 ROM 默认引擎画完搜索栏）
+    #     判断依据：本次 setprop 之前 engine 是否已经是目标值。
+    if [ "$_engine_before" = "$AD_ENGINE_VALUE" ]; then
+        NEED_LAUNCHER_RESTART=0
+        log "engine already set before apply, launcher restart skipped"
+    else
+        NEED_LAUNCHER_RESTART=1
+        log "engine was [$_engine_before], launcher restart needed"
+    fi
 
     # 1.5 清掉广告投放账本
     #     mumu_startup_ad_record 记着 ad_show_times，不清它弹窗只弹一次，
@@ -208,23 +238,42 @@ do_apply() {
     #    「游戏中心」图标一起删掉——那个图标的 intent 正好就是
     #    #Intent;...component=com.mumu.store/.MainActivity;end。
     #    症状是开机后图标先出现、几秒后消失，用户以为商店被卸载了。
+    #
+    #    这一步必须 force-stop 才能安全写库（桌面开着会锁库），
+    #    所以只在「确实还有广告 widget 要删」时才做，否则会白白
+    #    重启一次桌面，把 1.4 的优化抵消掉。
+    #
+    #    这里重启过桌面之后就不再让第 6 步重启第二次：
+    #    用 _launcher_rebuilt 标记，避免「force-stop 两次、HOME 两次」。
     DB=$(launcher_db)
     if [ -n "$DB" ]; then
         cp "$DB" "/data/local/tmp/launcher-backup-$(date +%Y%m%d-%H%M%S).db" 2>/dev/null
         # 删之前先数一遍，日志里留证
         before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE '$PKG/%';" 2>/dev/null)
-        am force-stop app.lawnchair
-        sleep 1
-        sqlite3 "$DB" "DELETE FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE '$PKG/%';" 2>/dev/null
-        log "cleaned $DB (ad widgets removed: ${before:-?}, app icons kept)"
+        if [ "${before:-0}" != "0" ]; then
+            am force-stop app.lawnchair
+            sleep 1
+            sqlite3 "$DB" "DELETE FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE '$PKG/%';" 2>/dev/null
+            log "cleaned $DB (ad widgets removed: ${before:-?}, app icons kept)"
+            _launcher_rebuilt=1
+        else
+            log "no ad widgets in $DB, db untouched"
+        fi
     else
         log "launcher db not found, skip"
     fi
 
-    # 6. 重启桌面
-    am force-stop app.lawnchair
-    sleep 1
-    input keyevent HOME
+    # 6. 重启桌面（只有前两步没重建过才需要）
+    if [ "$NEED_LAUNCHER_RESTART" = "1" ] && [ -z "$_launcher_rebuilt" ]; then
+        am force-stop app.lawnchair
+        sleep 1
+        input keyevent HOME
+        log "launcher restarted"
+    elif [ -n "$_launcher_rebuilt" ]; then
+        # 上面已经 force-stop 过，桌面是停的，发一次 HOME 拉起来
+        input keyevent HOME
+        log "launcher restarted (after widget cleanup)"
+    fi
 
     log "=== apply done ==="
 }
@@ -262,6 +311,20 @@ do_revert() {
     setprop "$AD_ENGINE_PROP" "" 2>/dev/null
     setprop "$AD_FCHANNEL_PROP" "$ORIG_FCHANNEL" 2>/dev/null
     log "$AD_ENGINE_PROP cleared, $AD_FCHANNEL_PROP -> $ORIG_FCHANNEL"
+
+    # 把开机自愈的两个脚本挪走。
+    #
+    # 不挪的话 revert 是假的：post-fs-data.d 的早期脚本下次开机会重新
+    # setprop，service.d 的入口会重新 apply 一遍 —— 卸载完重启广告全回来。
+    # 改扩展名而不是删除，方便用户想恢复时改回来。
+    for f in /data/adb/post-fs-data.d/00-mumu-ad-early.sh \
+             /data/adb/service.d/99-mumu-ad-clean.sh; do
+        if [ -f "$f" ]; then
+            mv "$f" "$f.disabled" 2>/dev/null && log "disabled $f"
+        fi
+    done
+    # 早期脚本和主脚本共用的 fchannel 备份，revert 完就没用了
+    rm -f "$ORIG_FCHANNEL_STASH" 2>/dev/null
 
     am force-stop app.lawnchair
     sleep 1

@@ -3,3 +3,4 @@ windows/backup/
 *.bak
 .DS_Store
 Thumbs.db
+.gh_tmp/
