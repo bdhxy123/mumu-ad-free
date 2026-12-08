@@ -1,0 +1,192 @@
+#!/system/bin/sh
+# ============================================================
+# MuMu 模拟器去广告 · 模拟器内部脚本（Android 15 实测）
+# ============================================================
+# 用法：
+#   sh mumu-ad-clean.sh apply    应用（开机自愈脚本也调这个）
+#   sh mumu-ad-clean.sh revert   回滚
+#   sh mumu-ad-clean.sh status   查看当前状态
+#
+# 需要 root（KernelSU / Magisk）。
+#
+# 设计原则：保留游戏中心，只去掉它弹广告的能力。
+#   ✔ 游戏中心能打开 / 搜索 / 下载 / 安装
+#   ✘ 不能往桌面塞广告块、不能弹悬浮窗广告
+# ============================================================
+
+LOG=/data/local/tmp/mumu_ad_clean.log
+
+log() { echo "[$(date '+%F %T')] $1" >> "$LOG"; }
+
+# 商店包名。改成别的渠道包时只动这一行。
+PKG=com.mumu.store
+
+# 四个桌面广告块（AppWidgetProvider）
+WIDGETS="
+$PKG/.widget.appWidgetProvider.AdBannerWidgetProvider
+$PKG/.widget.appWidgetProvider.DailyDiscoveryWidgetProvider
+$PKG/.widget.appWidgetProvider.HotActivityWidgetProvider
+$PKG/.widget.appWidgetProvider.FlashSaleWidgetProvider
+"
+
+# 让广告块自己复活的广播接收器。不禁它，广告第二天会重新长出来。
+RECEIVER=$PKG/.widget.receiver.WidgetOperateReceiver
+
+# ------------------------------------------------------------
+# root 检查
+# ------------------------------------------------------------
+# 走 /data/adb/service.d/ 时天然是 root；
+# 手动 adb 跑的时候经常是 shell uid，pm/appops/sqlite3 全会被拒。
+# 这里只警告不退出——apply 时组件那几步会失败，但日志会记下来。
+require_root() {
+    uid=$(id -u 2>/dev/null)
+    if [ "$uid" != "0" ]; then
+        echo "!! 当前不是 root（uid=$uid），pm / appops / sqlite3 会失败"
+        echo "!! 先跑一次 adb root，或用 su -c 包一层"
+        log "WARN not root, uid=$uid"
+        return 1
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------
+# 桌面数据库
+# ------------------------------------------------------------
+launcher_db() {
+    # 先试常见固定位置（省一次全盘 find），找不到再扫
+    for p in /data/data/app.lawnchair/databases /data/user/0/app.lawnchair/databases; do
+        if [ -d "$p" ]; then
+            f=$(ls "$p"/launcher*.db 2>/dev/null | head -n 1)
+            [ -n "$f" ] && echo "$f" && return
+        fi
+    done
+    find /data -xdev -path "*/app.lawnchair/databases/launcher*.db" 2>/dev/null | head -n 1
+}
+
+# ------------------------------------------------------------
+do_apply() {
+    log "=== apply start ==="
+    require_root || log "continue as non-root, expect failures"
+
+    # 1. 隐藏顶部搜索栏 / 推荐条。
+    #    厂商私有 prop，版本升级后可能失效，失效也无副作用。
+    setprop nemud.player_engine WOAPRO
+    log "player_engine -> $(getprop nemud.player_engine)"
+
+    # 2. 禁用桌面广告块
+    for c in $WIDGETS; do
+        pm disable "$c" >/dev/null 2>&1
+        log "disable $(basename "$c") -> $?"
+    done
+    pm disable "$RECEIVER" >/dev/null 2>&1
+    log "disable WidgetOperateReceiver -> $?"
+
+    # 3. 摘掉悬浮窗能力（B 档核心）
+    #    商店照样能用，但弹不出悬浮窗广告。
+    #    实测这条重启模拟器后仍保留。
+    appops set "$PKG" SYSTEM_ALERT_WINDOW ignore >/dev/null 2>&1
+    log "appops SAW -> $(appops get "$PKG" SYSTEM_ALERT_WINDOW 2>/dev/null)"
+
+    # 4. 掐掉后台常驻（可选，不影响前台使用）
+    #    两个名字都设：Android 15 里 RUN_ANY_IN_BACKGROUND 是被系统读的那个，
+    #    RUN_IN_BACKGROUND 留着是为了兼容旧版本和部分 ROM。
+    appops set "$PKG" RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1
+    appops set "$PKG" RUN_IN_BACKGROUND ignore >/dev/null 2>&1
+    log "appops RUN_ANY_IN_BACKGROUND -> ignore"
+
+    # 5. 清桌面残留图标
+    DB=$(launcher_db)
+    if [ -n "$DB" ]; then
+        cp "$DB" "/data/local/tmp/launcher-backup-$(date +%Y%m%d-%H%M%S).db" 2>/dev/null
+        am force-stop app.lawnchair
+        sleep 1
+        sqlite3 "$DB" "DELETE FROM favorites WHERE appWidgetProvider LIKE '$PKG/%';" 2>/dev/null
+        sqlite3 "$DB" "DELETE FROM favorites WHERE intent LIKE '%component=$PKG%.MainActivity%';" 2>/dev/null
+        log "cleaned $DB"
+    else
+        log "launcher db not found, skip"
+    fi
+
+    # 6. 重启桌面
+    am force-stop app.lawnchair
+    sleep 1
+    input keyevent HOME
+
+    log "=== apply done ==="
+}
+
+# ------------------------------------------------------------
+do_revert() {
+    log "=== revert start ==="
+    require_root || log "continue as non-root, expect failures"
+
+    for c in $WIDGETS; do
+        pm enable "$c" >/dev/null 2>&1
+        log "enable $(basename "$c") -> $?"
+    done
+    pm enable "$RECEIVER" >/dev/null 2>&1
+    log "enable WidgetOperateReceiver -> $?"
+
+    appops set "$PKG" SYSTEM_ALERT_WINDOW default >/dev/null 2>&1
+    appops set "$PKG" RUN_ANY_IN_BACKGROUND default >/dev/null 2>&1
+    appops set "$PKG" RUN_IN_BACKGROUND default >/dev/null 2>&1
+    log "appops reset to default"
+
+    # 搜索栏 prop 只能重启模拟器恢复
+    setprop nemud.player_engine "" 2>/dev/null
+    log "player_engine cleared"
+
+    am force-stop app.lawnchair
+    sleep 1
+    input keyevent HOME
+
+    log "=== revert done ==="
+}
+
+# ------------------------------------------------------------
+do_status() {
+    echo "--- 组件状态 ---"
+    for c in $WIDGETS $RECEIVER; do
+        short=$(basename "$c")
+        if dumpsys package "$PKG" 2>/dev/null | grep -A20 disabledComponents | grep -q "$short"; then
+            echo "  [disabled] $short"
+        else
+            echo "  [enabled ] $short"
+        fi
+    done
+
+    echo "--- 权限状态 ---"
+    # appops get 的输出本身就是 "OP_NAME: mode"，别再加前缀
+    for op in SYSTEM_ALERT_WINDOW RUN_IN_BACKGROUND; do
+        v=$(appops get "$PKG" "$op" 2>/dev/null | tr -d '\r' | head -n 1)
+        [ -z "$v" ] && v="$op: (unset)"
+        echo "  $v"
+    done
+
+    echo "--- 桌面残留 ---"
+    DB=$(launcher_db)
+    if [ -n "$DB" ]; then
+        n=$(sqlite3 "$DB" "SELECT COUNT(*) FROM favorites WHERE appWidgetProvider LIKE '$PKG/%';" 2>/dev/null)
+        echo "  $DB 剩 $n 条广告块"
+    else
+        echo "  未找到桌面数据库"
+    fi
+
+    echo "--- 游戏中心 ---"
+    if pidof "$PKG" >/dev/null 2>&1; then
+        echo "  运行中 (pid $(pidof "$PKG"))"
+    else
+        echo "  未运行（点开图标会自动起）"
+    fi
+}
+
+# ------------------------------------------------------------
+case "$1" in
+    apply)  do_apply ;;
+    revert) do_revert ;;
+    status) do_status ;;
+    *)
+        echo "用法: sh $0 {apply|revert|status}"
+        exit 1
+        ;;
+esac

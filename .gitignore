@@ -1,0 +1,5 @@
+windows/backup/
+*.log
+*.bak
+.DS_Store
+Thumbs.db
