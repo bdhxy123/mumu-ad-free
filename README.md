@@ -18,6 +18,7 @@
 | ✅ 清掉 | 右下角推广弹窗 | 清空 `programAds.json` + 删缓存图 |
 | ✅ 清掉 | 顶部搜索栏 / 推荐条 | `setprop nemud.player_engine WOAPRO` |
 | ✅ 清掉 | 悬浮窗广告能力 | `appops set SYSTEM_ALERT_WINDOW ignore` |
+| ✅ 清掉 | **开机弹窗广告**（UU 加速器） | 关 `com.mumu.acc` 的悬浮窗 + 禁 `AccMsgReceiver` |
 | ✅ 清掉 | 神策埋点 / 广告跳转 | hosts 拦截 2 个域名 |
 | **❌ 保留** | **游戏中心（应用商店）** | 能打开、搜索、下载、安装 |
 | **❌ 保留** | **应用下载通道** | 见下面「一个坑」 |
@@ -47,6 +48,60 @@ http=200  size=385617905  content-type=application/vnd.android.package-archive
 385 MB 的安卓安装包。
 
 拦了它，游戏中心里所有应用下不了、图标全空。所以本工具**只拦埋点域名**，CDN 一律不碰。广告靠清 json + 禁组件解决，不靠 hosts。
+
+---
+
+## 两个踩过的坑（都是我自己写出来的 bug）
+
+### 坑 1：删广告块的 SQL 顺手把商店图标删了
+
+第一版的清理语句是：
+
+```sql
+DELETE FROM favorites WHERE intent LIKE '%component=com.mumu.store%.MainActivity%';
+```
+
+本意是删「广告落地页图标」，结果**游戏中心自己的桌面图标就是这个 intent**：
+
+```
+#Intent;action=android.intent.action.MAIN;...component=com.mumu.store/.MainActivity;end
+```
+
+于是每次开机自愈都把商店图标一起删掉。症状很有迷惑性——
+
+```
+12-08 12:44:40.485  Launcher.IconCache: ... ComponentInfo{com.mumu.store/com.mumu.store.MainActivity}   ← 图标在
+12-08 12:44:58      自愈脚本执行 am force-stop + DELETE
+12-08 12:44:59.354  再加载时这一行消失                                                              ← 图标没了
+```
+
+**开机时图标先出现，几秒后自己消失**，看起来像商店被卸载了。
+
+修法：只删 widget 行，用 `itemType=4 AND appWidgetProvider LIKE '$PKG/%'` 双重限定，绝不按 intent 删。apply 日志现在会打 `ad widgets removed: N, app icons kept`。
+
+### 坑 2：禁了商店，开机还是弹广告
+
+因为弹窗的根本不是商店。
+
+`com.mumu.acc`（网易 UU 加速器）是 **`/system/priv-app` 预装**的独立包，界面上根本看不到它，却带着一条系统预授予的悬浮窗权限：
+
+```
+$ adb shell dumpsys package com.mumu.acc | grep SYSTEM_ALERT_WINDOW
+      android.permission.SYSTEM_ALERT_WINDOW
+      android.permission.SYSTEM_ALERT_WINDOW: granted=true
+```
+
+开机到 12:44:41 就被广播拉起来：
+
+```
+ActivityManager: Start proc 1760:com.mumu.acc/u0a18 for broadcast {com.mumu.acc/com.mumu.acc.AccMsgReceiver}
+ActivityManager: Background started FGS: Allowed [callingPackage: com.mumu.acc; ...
+                intent: Intent { cmp=com.mumu.acc/.AccService }; code:SYSTEM_ALERT_WINDOW_PERMISSION]
+```
+
+注意 `code:SYSTEM_ALERT_WINDOW_PERMISSION`——它就是拿这个权限起前台服务弹窗的。
+
+所以脚本里单独加了一段处理 `com.mumu.acc`：`SYSTEM_ALERT_WINDOW` 设 ignore、禁 `AccMsgReceiver`、后台运行也设 ignore。**不动 `AccService` 本体**，游戏中心里手动开加速还能用。
 
 ---
 
@@ -91,6 +146,8 @@ adb shell su -c "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mum
 重启后 `service.d` 会在开机完成 + 12 秒延迟后自动 `apply`。
 
 日志：`/data/local/tmp/mumu_ad_clean.log`
+
+> **本机的 `service.d` 会把脚本跑两遍**（实测日志每行出现两次）。`apply` 幂等，跑两遍不会坏，但会白 force-stop 两次桌面、多删一轮 widget。所以 `99-mumu-ad-clean.sh` 里用 `mkdir` 的原子性做了单实例锁，第二个实例打印 `another instance is running (lock held), skip` 后直接退出。锁在 `trap EXIT` 里释放，陈旧锁（pid 已不存在）会自动回收。
 
 ---
 
@@ -154,6 +211,7 @@ mumu-ad-free/
 - **`nemud.player_engine` 是厂商私有 prop**，版本升级后可能失效。失效也只是搜索栏回来，不会坏事。
 - **桌面数据库路径写死了 Lawnchair**（`app.lawnchair`）。换第三方桌面的用户，第 4 步会跳过（脚本会提示）。
 - **渠道包可能不同**。包名默认 `com.mumu.store`，改 `mumu-ad-clean.sh` 顶部 `PKG=` 一行即可。
+- **`com.mumu.acc` 只在 MuMu 上验证过**。它是 ROM 内置的 UU 加速器；如果你的 MuMu 版本里没有这个包，脚本那几步会静默失败，不影响其他部分。
 - **只测了 Android 15 + KernelSU**。Magisk 理论上一样，没跑过。
 
 ---

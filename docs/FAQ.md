@@ -1,5 +1,68 @@
 # 常见问题
 
+## 开机还是会弹广告，是不是没生效？
+
+先分清是哪种广告，两个来源完全不同：
+
+| 现象 | 来源 | 处理 |
+|---|---|---|
+| 桌面突然多出广告块 / 卡片 | `com.mumu.store` 的 4 个 AppWidgetProvider | `pm disable`（脚本已做） |
+| 屏幕中间弹出窗口 / 右下角浮层 | **`com.mumu.acc`（UU 加速器）** | 见下 |
+| 宿主机 MuMu 窗口右下角弹窗 | 宿主 `programAds.json` | `windows/去广告.bat` |
+
+第二种是独立的包，**禁商店对它没有任何影响**。它是 ROM 预装的 priv-app，`SYSTEM_ALERT_WINDOW` 被系统预授予为 `granted=true`，开机收到 `com.mumu.action.LAUNCH_ACC_SERVICE_SILENTLY` 就起 `AccService` 弹窗，日志里会写：
+
+```
+Background started FGS: Allowed [callingPackage: com.mumu.acc; ...
+  intent: Intent { cmp=com.mumu.acc/.AccService }; code:SYSTEM_ALERT_WINDOW_PERMISSION]
+```
+
+脚本 4.5 步专门处理它：`SYSTEM_ALERT_WINDOW` 设 ignore + 禁 `AccMsgReceiver` + 后台运行 ignore。验证：
+
+```bash
+adb shell appops get com.mumu.acc SYSTEM_ALERT_WINDOW
+# 期望：SYSTEM_ALERT_WINDOW: ignore; rejectTime=+Xm ago
+# rejectTime 有值 = 系统真的拒过一次，权限位生效了
+
+adb shell dumpsys package com.mumu.acc | grep -A3 disabledComponents
+# 期望：com.mumu.acc.AccMsgReceiver
+```
+
+---
+
+## 重启后游戏中心图标先出现、几秒后又消失？
+
+这是 v1 的 bug，已在 v2 修掉。原因：清理 SQL 用了 `intent LIKE '%component=com.mumu.store%.MainActivity%'`，而游戏中心自己的桌面图标就是这个 intent，于是每次开机自愈都把图标删掉。
+
+v2 改成只删 widget 行：
+
+```sql
+DELETE FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE 'com.mumu.store/%';
+```
+
+apply 日志现在会打 `ad widgets removed: N, app icons kept`，N 是删掉的广告块数。
+
+如果图标已经丢了，手动插回去：
+
+```bash
+adb shell su -c "sqlite3 /data/data/app.lawnchair/databases/launcher_4_7_6_1.db \
+  \"INSERT INTO favorites (title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,rank,modified) \
+  VALUES ('游戏中心','#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;launchFlags=0x10200000;component=com.mumu.store/.MainActivity;end',-100,0,4,1,1,1,0,0,0);\""
+adb shell am force-stop app.lawnchair && adb shell input keyevent HOME
+```
+
+---
+
+## 日志里每行都出现两次？
+
+本机的 `service.d` 会把开机脚本跑两遍（实测，原因未定位，但不是脚本副本、不是回读重复——`od -c` 看原始字节确实写了两份）。
+
+v2 用 `mkdir` 原子锁挡掉了第二个实例，现在日志里会看到一行 `another instance is running (lock held), skip`，其余步骤只执行一次。
+
+`apply` 本身幂等，所以就算没有锁也不会把系统搞坏，只是白 force-stop 桌面两次。
+
+---
+
 ## 游戏中心还能用吗？
 
 能。打开、搜索、下载、安装全部正常。

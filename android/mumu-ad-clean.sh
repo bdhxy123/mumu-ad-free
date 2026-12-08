@@ -32,6 +32,20 @@ $PKG/.widget.appWidgetProvider.FlashSaleWidgetProvider
 # 让广告块自己复活的广播接收器。不禁它，广告第二天会重新长出来。
 RECEIVER=$PKG/.widget.receiver.WidgetOperateReceiver
 
+# 开机弹窗的真正元凶：网易 UU 加速器，作系统 priv-app 预装在
+# /system/priv-app/com.mumu.acc/。它带一条系统预授予的
+# SYSTEM_ALERT_WINDOW（granted=true），开机收到
+# com.mumu.action.LAUNCH_ACC_SERVICE_SILENTLY 就起 AccService 弹悬浮窗。
+# 它和游戏中心是两个独立包，禁商店对它没有任何影响——这就是
+# 「禁了商店怎么重启还弹广告」的原因。
+ACC_PKG=com.mumu.acc
+
+# 拉起 AccService 的静默广播接收器（开机自启就靠它们）。
+# 只禁 Receiver，不动 AccService 本身——游戏中心里手动开加速还能用。
+ACC_RECEIVERS="
+$ACC_PKG/.AccMsgReceiver
+"
+
 # ------------------------------------------------------------
 # root 检查
 # ------------------------------------------------------------
@@ -94,15 +108,37 @@ do_apply() {
     appops set "$PKG" RUN_IN_BACKGROUND ignore >/dev/null 2>&1
     log "appops RUN_ANY_IN_BACKGROUND -> ignore"
 
-    # 5. 清桌面残留图标
+    # 4.5 关掉开机弹窗源：网易 UU 加速器（com.mumu.acc）
+    #     它不在应用列表里，是 /system/priv-app 预装的，界面上根本找不到，
+    #     所以只能从 appops 下手。三步：
+    #       a) SAW 设 ignore —— 拿掉悬浮窗能力，弹不出来
+    #       b) 静默启动的广播接收器禁用 —— 开机不再被拉起来
+    #       c) 后台运行 ignore —— 起来了也活不久
+    appops set "$ACC_PKG" SYSTEM_ALERT_WINDOW ignore >/dev/null 2>&1
+    log "acc appops SAW -> $(appops get "$ACC_PKG" SYSTEM_ALERT_WINDOW 2>/dev/null)"
+    appops set "$ACC_PKG" RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1
+    appops set "$ACC_PKG" RUN_IN_BACKGROUND ignore >/dev/null 2>&1
+    for c in $ACC_RECEIVERS; do
+        pm disable "$c" >/dev/null 2>&1
+        log "disable acc $(basename "$c") -> $?"
+    done
+
+    # 5. 清桌面残留广告块
+    #
+    #    只删 widget 行（itemType=4），绝不删商店自己的启动图标。
+    #    教训：写 intent LIKE '%component=$PKG%.MainActivity%' 会把
+    #    「游戏中心」图标一起删掉——那个图标的 intent 正好就是
+    #    #Intent;...component=com.mumu.store/.MainActivity;end。
+    #    症状是开机后图标先出现、几秒后消失，用户以为商店被卸载了。
     DB=$(launcher_db)
     if [ -n "$DB" ]; then
         cp "$DB" "/data/local/tmp/launcher-backup-$(date +%Y%m%d-%H%M%S).db" 2>/dev/null
+        # 删之前先数一遍，日志里留证
+        before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE '$PKG/%';" 2>/dev/null)
         am force-stop app.lawnchair
         sleep 1
-        sqlite3 "$DB" "DELETE FROM favorites WHERE appWidgetProvider LIKE '$PKG/%';" 2>/dev/null
-        sqlite3 "$DB" "DELETE FROM favorites WHERE intent LIKE '%component=$PKG%.MainActivity%';" 2>/dev/null
-        log "cleaned $DB"
+        sqlite3 "$DB" "DELETE FROM favorites WHERE itemType=4 AND appWidgetProvider LIKE '$PKG/%';" 2>/dev/null
+        log "cleaned $DB (ad widgets removed: ${before:-?}, app icons kept)"
     else
         log "launcher db not found, skip"
     fi
@@ -131,6 +167,16 @@ do_revert() {
     appops set "$PKG" RUN_ANY_IN_BACKGROUND default >/dev/null 2>&1
     appops set "$PKG" RUN_IN_BACKGROUND default >/dev/null 2>&1
     log "appops reset to default"
+
+    # UU 加速器恢复原状
+    appops set "$ACC_PKG" SYSTEM_ALERT_WINDOW default >/dev/null 2>&1
+    appops set "$ACC_PKG" RUN_ANY_IN_BACKGROUND default >/dev/null 2>&1
+    appops set "$ACC_PKG" RUN_IN_BACKGROUND default >/dev/null 2>&1
+    for c in $ACC_RECEIVERS; do
+        pm enable "$c" >/dev/null 2>&1
+        log "enable acc $(basename "$c") -> $?"
+    done
+    log "acc restored"
 
     # 搜索栏 prop 只能重启模拟器恢复
     setprop nemud.player_engine "" 2>/dev/null
@@ -161,6 +207,19 @@ do_status() {
         v=$(appops get "$PKG" "$op" 2>/dev/null | tr -d '\r' | head -n 1)
         [ -z "$v" ] && v="$op: (unset)"
         echo "  $v"
+    done
+
+    echo "--- UU 加速器（开机弹窗源）---"
+    v=$(appops get "$ACC_PKG" SYSTEM_ALERT_WINDOW 2>/dev/null | tr -d '\r' | head -n 1)
+    [ -z "$v" ] && v="SYSTEM_ALERT_WINDOW: (unset)"
+    echo "  $v"
+    for c in $ACC_RECEIVERS; do
+        short=$(basename "$c")
+        if dumpsys package "$ACC_PKG" 2>/dev/null | grep -A20 disabledComponents | grep -q "$short"; then
+            echo "  [disabled] $short"
+        else
+            echo "  [enabled ] $short"
+        fi
     done
 
     echo "--- 桌面残留 ---"
