@@ -1,13 +1,63 @@
 # 常见问题
 
+## 桌面正中那块「无限大」大图、右上角带「去广告」角标，是什么？
+
+**这是 Lawnchair 自己画的，不是商店、也不是悬浮窗。**
+
+我先猜了两次都错：先以为是商店的 widget，再以为是 `com.mumu.acc` 的悬浮窗。`uiautomator dump` 一看 `package` 全是 `app.lawnchair`：
+
+```
+package="app.lawnchair"  id=app.lawnchair:id/pic       bounds=[200,118][1400,818]
+package="app.lawnchair"  id=app.lawnchair:id/member    bounds=[1266,118][1352,154]
+  └ memberText  text="去广告"
+package="app.lawnchair"  id=app.lawnchair:id/close     bounds=[1361,118][1397,154]
+```
+
+MuMu 把开源启动器 Lawnchair 魔改成 `15.0.0.7` 塞进 `/system/priv-app/Lawnchair/`，在里面加了广告模块（`Lcom/mumu/core/ad/StartupAdRecord;`、`MumuStartupAdBinding`）。
+
+关掉它的办法是改两个 prop：
+
+```bash
+setprop nemud.player_engine WOAPRO
+setprop nemud.player_fchannel yx1999
+```
+
+**改完必须重启 launcher 才生效**：
+
+```bash
+adb shell "am force-stop app.lawnchair; input keyevent KEYCODE_HOME"
+```
+
+`fchannel=yx1999` 只压住大图弹窗；`engine=WOAPRO` 连顶部搜索栏和轮播广告一起干掉。两个都设最保险。
+
+> 为什么这两个值有用：服务端下发的 `mumu_ad_removal_config` 里有个 `exclude_fchannels` 白名单，18 个合作渠道都在里头（`yx1999`、`yx-myqx`、`taptap-c-1999`…），这些渠道本来就是免广告的。默认的 `nochannel-mumu12` 不在名单里，所以广告照放。改 prop 是**把机器伪装成合作渠道**，让本地判定认这个身份——不是破解服务端。
+
+---
+
+## 改了 prop，重启模拟器又回来了
+
+对，这两个 prop 不持久。
+
+它们在 `/dev/props` 里，不是 `persist.*` 前缀，所以重启即回 ROM 默认值。必须靠 `service.d` 开机重跑：
+
+```bash
+adb push android/99-mumu-ad-clean.sh /data/adb/service.d/
+adb shell "chmod 755 /data/adb/service.d/99-mumu-ad-clean.sh"
+```
+
+**这一步不是可选优化**——不做的话每次重启桌面大图弹窗都会回来。
+
+---
+
 ## 开机还是会弹广告，是不是没生效？
 
-先分清是哪种广告，两个来源完全不同：
+先分清是哪种广告，三个来源完全不同：
 
 | 现象 | 来源 | 处理 |
 |---|---|---|
 | 桌面突然多出广告块 / 卡片 | `com.mumu.store` 的 4 个 AppWidgetProvider | `pm disable`（脚本已做） |
 | 屏幕中间弹出窗口 / 右下角浮层 | **`com.mumu.acc`（UU 加速器）** | 见下 |
+| **桌面正中「无限大」大图 + 顶部搜索栏轮播** | **Lawnchair 自己画的** | `setprop` 两个 prop，见上 |
 | 宿主机 MuMu 窗口右下角弹窗 | 宿主 `programAds.json` | `windows/去广告.bat` |
 
 第二种是独立的包，**禁商店对它没有任何影响**。它是 ROM 预装的 priv-app，`SYSTEM_ALERT_WINDOW` 被系统预授予为 `granted=true`，开机收到 `com.mumu.action.LAUNCH_ACC_SERVICE_SILENTLY` 就起 `AccService` 弹窗，日志里会写：
@@ -45,7 +95,7 @@ apply 日志现在会打 `ad widgets removed: N, app icons kept`，N 是删掉�
 如果图标已经丢了，手动插回去：
 
 ```bash
-adb shell su -c "sqlite3 /data/data/app.lawnchair/databases/launcher_4_7_6_1.db \
+adb shell "sqlite3 /data/data/app.lawnchair/databases/launcher_4_7_6_1.db \
   \"INSERT INTO favorites (title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,rank,modified) \
   VALUES ('游戏中心','#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;launchFlags=0x10200000;component=com.mumu.store/.MainActivity;end',-100,0,4,1,1,1,0,0,0);\""
 adb shell am force-stop app.lawnchair && adb shell input keyevent HOME
@@ -97,7 +147,7 @@ pm disable com.mumu.store
 说明 `WidgetOperateReceiver` 还活着。检查：
 
 ```bash
-adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh status"
+adb shell "sh /data/local/tmp/mumu-ad-clean.sh status"
 ```
 
 看 `WidgetOperateReceiver` 那行是不是 `[disabled]`。如果还是 `[enabled]`，说明 `pm disable` 没成功——通常是 root 没拿到。
@@ -181,8 +231,12 @@ MuMu 升级会：
 - 重置 `startupImage` 和 `ProgramAds` 目录
 - 新增/重命名广告组件（包名后缀可能变）
 - 覆盖 `/system/etc/hosts`
+- **重置 `nemud.player_engine` / `nemud.player_fchannel`**，桌面大图弹窗会回来
+- **可能换掉 `WOAPRO` / `yx1999` 这两个值的含义**（厂商内部标识，没有稳定性保证）
 
-建议升完级重跑一遍两个脚本，然后 `status` 看一眼。
+建议升完级重跑一遍两个脚本，然后 `status` 看一眼两个 prop 是否还是 ✓。
+
+如果 `status` 显示 prop 设上了、大图弹窗却还在，说明厂商改了判定逻辑，那两个值失效了。这时按 `docs/实测记录.md` 第 17 节的方法重新定位——大概率要往新的 `exclude_fchannels` 名单里找一个当前生效的渠道值。
 
 ---
 
@@ -191,7 +245,7 @@ MuMu 升级会：
 可以。别跑 `去广告.bat`，直接跑 Android 侧：
 
 ```bash
-adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh apply"
+adb shell "sh /data/local/tmp/mumu-ad-clean.sh apply"
 ```
 
 ---

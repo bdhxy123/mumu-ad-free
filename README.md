@@ -17,6 +17,8 @@
 | ✅ 清掉 | 桌面残留图标 | 从 Lawnchair `favorites` 表删除 |
 | ✅ 清掉 | 右下角推广弹窗 | 清空 `programAds.json` + 删缓存图 |
 | ✅ 清掉 | 顶部搜索栏 / 推荐条 | `setprop nemud.player_engine WOAPRO` |
+| ✅ 清掉 | **桌面「无限大」大图弹窗** | 同上 + `setprop nemud.player_fchannel yx1999` |
+| ✅ 清掉 | **搜索栏轮播广告条** | 同上 |
 | ✅ 清掉 | 悬浮窗广告能力 | `appops set SYSTEM_ALERT_WINDOW ignore` |
 | ✅ 清掉 | **开机弹窗广告**（UU 加速器） | 关 `com.mumu.acc` 的悬浮窗 + 禁 `AccMsgReceiver` |
 | ✅ 清掉 | 神策埋点 / 广告跳转 | hosts 拦截 2 个域名 |
@@ -53,8 +55,9 @@ http=200  size=385617905  content-type=application/vnd.android.package-archive
 
 ## 两个踩过的坑（都是我自己写出来的 bug）
 
-### 坑 1：删广告块的 SQL 顺手把商店图标删了
+> 补了第三个坑（「无限大」弹窗的真实来源），单独放在下面「坑 3」。那一个推翻了前两版结论。
 
+### 坑 1：删广告块的 SQL 顺手把商店图标删了
 第一版的清理语句是：
 
 ```sql
@@ -103,6 +106,102 @@ ActivityManager: Background started FGS: Allowed [callingPackage: com.mumu.acc; 
 
 所以脚本里单独加了一段处理 `com.mumu.acc`：`SYSTEM_ALERT_WINDOW` 设 ignore、禁 `AccMsgReceiver`、后台运行也设 ignore。**不动 `AccService` 本体**，游戏中心里手动开加速还能用。
 
+### 坑 3：禁了商店、也禁了 UU 加速器，桌面正中还是杵着「无限大」
+
+这是本项目挖得最深的一个坑，前后推翻了两次自己的判断。
+
+第一版结论：这是商店的 widget。
+第二版结论：这是 `com.mumu.acc` 的悬浮窗。
+
+**两个都错。**
+
+`uiautomator dump` 一跑就露馅——那块大图的 `package` 是 `app.lawnchair`：
+
+```
+package="app.lawnchair"  id=app.lawnchair:id/pic        bounds=[200,118][1400,818]
+package="app.lawnchair"  id=app.lawnchair:id/member     bounds=[1266,118][1352,154]
+  └ memberIcon  (ImageView)
+  └ memberText  text="去广告"
+package="app.lawnchair"  id=app.lawnchair:id/close      bounds=[1361,118][1397,154]
+```
+
+也就是说：**这块「无限大」大图 + 右上角「去广告」角标 + 关闭按钮，全是 Lawnchair 自己 inflate 出来的 View。**
+
+`dumpsys window` 里也只有 `app.lawnchair` 自己的两个窗口，没有任何独立悬浮窗层：
+
+```
+Window #6 Window{fb74754 u0 app.lawnchair/app.lawnchair.LawnchairLauncher} appop=NONE
+Window #7 Window{4f94e30 u0 app.lawnchair/app.lawnchair.LawnchairLauncher} appop=NONE
+```
+
+MuMu 把 `Lawnchair`（一个开源启动器）魔改成了 `15.0.0.7`，塞进 `/system/priv-app/Lawnchair/`，然后在里面加了自家广告模块。反编译 `classes5.dex` 能看到这些定制类：
+
+```
+Lcom/mumu/core/ad/StartupAdRecord;
+Lcom/mumu/core/service/model/AdRemovalSetting;
+Lcom/mumu/core/service/model/AdRemovalSettingModule;
+Lcom/android/launcher3/databinding/MumuStartupAdBinding;
+```
+
+对应字符串里有两个模块名，正好对上两块广告：
+
+```
+launcher_launching_campaign   → 顶部搜索栏轮播条
+launcher_popup                → 桌面「无限大」大图弹窗
+```
+
+判定逻辑的日志 tag 是 `[ADRemovalShowManager]`，关键那行：
+
+```
+[ADRemovalShowManager] showOnStartAd allowed by ad removal setting
+```
+
+它拿 `nemud.player_fchannel` 去比对服务端下发的 `mumu_ad_removal_config.exclude_fchannels` 列表。列表里那 18 个都是 MuMu 的合作渠道（`yx1999`、`yx-myqx`、`taptap-c-1999`……），**这些渠道本来就是免广告的**。默认的 `nochannel-mumu12` 不在表里，所以广告照常放。
+
+于是解法就一行字：
+
+```bash
+setprop nemud.player_engine WOAPRO
+setprop nemud.player_fchannel yx1999
+```
+
+**不是破解，是把机器伪装成合作渠道。** 厂商服务端本来就会给这些渠道下发免广告配置，我们只是让本地判定也认这个身份。
+
+#### 单变量测试结果
+
+改完 prop 一定要重启 launcher（`am force-stop app.lawnchair` + HOME）才生效。四个配置各跑一遍：
+
+| engine | fchannel | 桌面大图弹窗 | 搜索栏轮播 | `mumu_search_bar` |
+|---|---|---|---|---|
+| 空 | `nochannel-mumu12` | **有** | 有 | 在 |
+| 空 | `yx1999` | 无 | **有** | 在 |
+| `WOAPRO` | `nochannel-mumu12` | 无 | 无 | **整个消失** |
+| `WOAPRO` | `yx1999` | 无 | 无 | 整个消失 |
+
+`A→C→A→C` 交替跑了 4 轮，结果稳定复现。所以：
+
+- `fchannel=yx1999` 只压住弹出的大图
+- `engine=WOAPRO` 连搜索栏广告和整个搜索栏一起干掉
+- 两个都设最保险
+
+（`WOAPRO` 就是 MuMu 的「Windows on ARM 专业版」标识，代码里紧挨着 `WOA`。engine 变了，launcher 走的是另一条布局分支，压根不去加载广告视图。）
+
+#### 附带踩的坑：广告有个「已投放」账本
+
+`com.android.launcher3.prefs.xml` 里有这么一条：
+
+```xml
+<string name="mumu_startup_ad_record">
+  {"ad_id":"4YOu5x-BCMhtJ","ad_last_time":1796368781550,"ad_show_times":1}
+</string>
+```
+
+`ad_show_times` 是计数。**不清它，弹窗只弹一次**——第二次启动就没有了，会让人误以为「我那个改动生效了」。
+
+这个坑把我坑了一轮：A 组（基线）连跑两次都显示无弹窗，差点得出「基线的广告本来就不出现」的错误结论。后来发现是账本在起作用，改成每次测试前先 `sed -i '/mumu_startup_ad_record/d'` 才拿到干净数据。
+
+现在 `apply` 里会顺手清掉它，保证每次开机都能真实看到效果。
+
 ---
 
 ## 用法
@@ -126,24 +225,37 @@ cd windows
 
 ### Android 侧（桌面广告 + 悬浮窗）
 
-需要 root（KernelSU / Magisk）。
+需要 root。
+
+**MuMu 自带 root**：设置里打开「Root 权限」后，`adb shell` 直接就是 root，设备上没有 `su` 可执行文件，所以命令**不要套 `su -c`**：
 
 ```bash
+adb shell id          # uid=0(root) ... context=u:r:su:s0  ← 已经是 root
 adb push android/mumu-ad-clean.sh /data/local/tmp/
-adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh apply"
-adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh status"
-adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh revert"
+adb shell "sh /data/local/tmp/mumu-ad-clean.sh apply"
+adb shell "sh /data/local/tmp/mumu-ad-clean.sh status"
+adb shell "sh /data/local/tmp/mumu-ad-clean.sh revert"
 ```
+
+如果你用的是真机 + KernelSU/Magisk，`adb shell` 不是 root，就要加：
+
+```bash
+adb shell su -c "sh /data/local/tmp/mumu-ad-clean.sh apply"
+```
+
+两种都能跑，脚本本身不关心调用方式。
 
 ### 开机自动跑
 
 ```bash
 adb push android/mumu-ad-clean.sh /data/adb/
 adb push android/99-mumu-ad-clean.sh /data/adb/service.d/
-adb shell su -c "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mumu-ad-clean.sh"
+adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mumu-ad-clean.sh"
 ```
 
 重启后 `service.d` 会在开机完成 + 12 秒延迟后自动 `apply`。
+
+> 开机自愈这步是**必需的**，不是可选优化。`nemud.player_engine` / `nemud.player_fchannel` 都不持久（在 `/dev/props` 里），重启模拟器就回 ROM 默认值，桌面大图弹窗会回来。靠 `service.d` 每次开机重设。
 
 日志：`/data/local/tmp/mumu_ad_clean.log`
 
@@ -208,11 +320,12 @@ mumu-ad-free/
 ## 已知限制
 
 - **通知栏广告挡不住**。`POST_NOTIFICATION` 被系统 `SYSTEM_FIXED` 锁死，`appops set` 读回仍是 `allow`，`pm revoke` 无效。`cmd notification` 也没有关闭渠道的子命令。所以商店自己发的下载进度通知会在。
-- **`nemud.player_engine` 是厂商私有 prop**，版本升级后可能失效。失效也只是搜索栏回来，不会坏事。
+- **两个 `nemud.player_*` prop 都不持久**。它们在 `/dev/props` 里，重启模拟器回到 ROM 默认值。靠 `service.d` 开机自动重设，卸掉那个脚本广告就回来。
+- **`WOAPRO` / `yx1999` 是厂商内部值**，MuMu 换版本后可能改。改了就只剩「去掉 widget、去掉悬浮窗、去掉开屏图」这些，桌面大图弹窗会回来。
 - **桌面数据库路径写死了 Lawnchair**（`app.lawnchair`）。换第三方桌面的用户，第 4 步会跳过（脚本会提示）。
 - **渠道包可能不同**。包名默认 `com.mumu.store`，改 `mumu-ad-clean.sh` 顶部 `PKG=` 一行即可。
 - **`com.mumu.acc` 只在 MuMu 上验证过**。它是 ROM 内置的 UU 加速器；如果你的 MuMu 版本里没有这个包，脚本那几步会静默失败，不影响其他部分。
-- **只测了 Android 15 + KernelSU**。Magisk 理论上一样，没跑过。
+- **只测了一个版本**：MuMu Player 6.8.11.0 / Android 15 (SDK 35) / MuMu 自带 root。KernelSU、Magisk 理论上一样（脚本只用 `pm`/`appops`/`setprop`/`sqlite3`），没跑过。
 
 ---
 

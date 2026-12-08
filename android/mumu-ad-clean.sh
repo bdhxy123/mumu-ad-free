@@ -7,7 +7,9 @@
 #   sh mumu-ad-clean.sh revert   回滚
 #   sh mumu-ad-clean.sh status   查看当前状态
 #
-# 需要 root（KernelSU / Magisk）。
+# 需要 root。
+#   MuMu：设置里开「Root 权限」，之后 adb shell 直接是 root，不要套 su
+#   KernelSU / Magisk：adb shell su -c "sh ..."
 #
 # 设计原则：保留游戏中心，只去掉它弹广告的能力。
 #   ✔ 游戏中心能打开 / 搜索 / 下载 / 安装
@@ -31,6 +33,44 @@ $PKG/.widget.appWidgetProvider.FlashSaleWidgetProvider
 
 # 让广告块自己复活的广播接收器。不禁它，广告第二天会重新长出来。
 RECEIVER=$PKG/.widget.receiver.WidgetOperateReceiver
+
+# 桌面「无限大」大图弹窗 + 顶部搜索栏轮播条的真实来源。
+#
+# 2026-12-08 实测确认（4/4 复现）：这两块广告是 Lawnchair（app.lawnchair，
+# /system/priv-app/Lawnchair/ 里的 MuMu 魔改版 15.0.0.7）**自己画的**，
+# 既不是商店 widget，也不是 com.mumu.acc 的悬浮窗：
+#
+#   app.lawnchair:id/pic       [200,118][1400,818]   ← 「无限大」整块大图
+#   app.lawnchair:id/memberText text="去广告"          ← 右上角角标
+#   app.lawnchair:id/close     [1361,118][1397,154]  ← 关闭按钮
+#   app.lawnchair:id/searchAdListView                  ← 顶部搜索栏轮播
+#
+# 代码里对应的模块名（classes5.dex 字符串实测命中）：
+#   launcher_launching_campaign   顶部轮播条
+#   launcher_popup                桌面大图弹窗
+#   判定日志 '[ADRemovalShowManager] showOnStartAd allowed by ad removal setting'
+#
+# 两个 prop 都能压住它，机制不同：
+#   nemud.player_engine=WOAPRO      → 启动弹窗 + 搜索栏广告 + 整个 mumu_search_bar 全没了
+#   nemud.player_fchannel=yx1999    → 只压住启动弹窗，搜索栏还在
+#
+# 本脚本两个一起设，互为备份。这两个值是 MuMu 自家的「WOA / 合作渠道」标记，
+# 不是破解值——厂商服务端本来就会给这些渠道下发免广告配置。
+#
+# ⚠ 两个 prop 都在 /dev/props 里，重启后回到 ROM 默认值，必须每次开机重设。
+#    service.d 会在开机后自动跑本脚本，所以挂上就自动保持了。
+#
+# 另有一个干扰项必须知道：prefs 里的 mumu_startup_ad_record 记录了
+# {"ad_id":...,"ad_show_times":1}。它是「这个广告已经弹过几次」的账本，
+# 不清它的话弹窗只弹一次，会让人误以为某个改动生效了。测试时务必先删。
+AD_ENGINE_PROP=nemud.player_engine
+AD_ENGINE_VALUE=WOAPRO
+AD_FCHANNEL_PROP=nemud.player_fchannel
+AD_FCHANNEL_VALUE=yx1999
+
+# revert 时 fchannel 要还原成什么。ROM 出厂值是 nochannel-mumu12，
+# 但渠道包可能不同，所以 apply 第一次跑的时候会把原值记到这里。
+ORIG_FCHANNEL_STASH=/data/local/tmp/mumu_orig_fchannel
 
 # 开机弹窗的真正元凶：网易 UU 加速器，作系统 priv-app 预装在
 # /system/priv-app/com.mumu.acc/。它带一条系统预授予的
@@ -56,7 +96,8 @@ require_root() {
     uid=$(id -u 2>/dev/null)
     if [ "$uid" != "0" ]; then
         echo "!! 当前不是 root（uid=$uid），pm / appops / sqlite3 会失败"
-        echo "!! 先跑一次 adb root，或用 su -c 包一层"
+        echo "!! MuMu：设置里开「Root 权限」，adb shell 本身就是 root"
+        echo "!! 真机/KernelSU/Magisk：用 su -c 包一层"
         log "WARN not root, uid=$uid"
         return 1
     fi
@@ -67,14 +108,19 @@ require_root() {
 # 桌面数据库
 # ------------------------------------------------------------
 launcher_db() {
-    # 先试常见固定位置（省一次全盘 find），找不到再扫
+    # 先试常见固定位置（省一次全盘 find），找不到再扫。
+    #
+    # 用 launcher_*.db 而不是 launcher*.db：后者会优先命中 launcher.db
+    # （字典序），而 sqlite3 打开一个不存在的库时会**自动创建一个 0 字节空库**，
+    # 于是选中空库、SELECT 全返回空、日志显示 removed: 0，看起来像「没问题」。
+    # 踩过一次，改用 launcher_*.db。
     for p in /data/data/app.lawnchair/databases /data/user/0/app.lawnchair/databases; do
         if [ -d "$p" ]; then
-            f=$(ls "$p"/launcher*.db 2>/dev/null | head -n 1)
+            f=$(ls "$p"/launcher_*.db 2>/dev/null | head -n 1)
             [ -n "$f" ] && echo "$f" && return
         fi
     done
-    find /data -xdev -path "*/app.lawnchair/databases/launcher*.db" 2>/dev/null | head -n 1
+    find /data -xdev -path "*/app.lawnchair/databases/launcher_*.db" 2>/dev/null | head -n 1
 }
 
 # ------------------------------------------------------------
@@ -82,10 +128,42 @@ do_apply() {
     log "=== apply start ==="
     require_root || log "continue as non-root, expect failures"
 
-    # 1. 隐藏顶部搜索栏 / 推荐条。
-    #    厂商私有 prop，版本升级后可能失效，失效也无副作用。
-    setprop nemud.player_engine WOAPRO
-    log "player_engine -> $(getprop nemud.player_engine)"
+    # 1. 干掉 MuMu 魔改 Lawnchair 自己画的启动广告
+    #
+    #    这是本项目最核心的一步，也是最后才找到的一步。
+    #    前面禁 widget / 禁悬浮窗 / 删桌面残留全都管不到「无限大」大图，
+    #    因为那块图是 app.lawnchair 自己 inflate 的 View
+    #    （app.lawnchair:id/pic + memberText「去广告」+ close），
+    #    不是 AppWidgetHost 里的 widget，也不是别的包的悬浮窗。
+    #
+    #    证据：
+    #      uiautomator dump 里这些节点的 package=app.lawnchair
+    #      dumpsys window 里只有 app.lawnchair 自己的两个窗口
+    #      logcat 里 grep ADRemoval 零命中（日志被 release 包剥掉了）
+    #
+    #    两个 prop 的差别（单变量测试 4/4 复现）：
+    #      engine=WOAPRO   → 弹窗消失 + searchAdListView 消失 + mumu_search_bar 整个消失
+    #      fchannel=yx1999 → 弹窗消失，searchAdListView 还在
+    #    两个都设，互为备份；降级时至少还能盖住弹窗。
+    setprop "$AD_ENGINE_PROP" "$AD_ENGINE_VALUE" 2>/dev/null
+    # 第一次 apply 时把 fchannel 原值存下来，revert 才知道还原成什么
+    if [ ! -f "$ORIG_FCHANNEL_STASH" ]; then
+        getprop "$AD_FCHANNEL_PROP" > "$ORIG_FCHANNEL_STASH" 2>/dev/null
+    fi
+    ORIG_FCHANNEL=$(cat "$ORIG_FCHANNEL_STASH" 2>/dev/null)
+    [ -z "$ORIG_FCHANNEL" ] && ORIG_FCHANNEL=nochannel-mumu12
+    setprop "$AD_FCHANNEL_PROP" "$AD_FCHANNEL_VALUE" 2>/dev/null
+    log "$AD_ENGINE_PROP -> $(getprop $AD_ENGINE_PROP)"
+    log "$AD_FCHANNEL_PROP -> $(getprop $AD_FCHANNEL_PROP)"
+
+    # 1.5 清掉广告投放账本
+    #     mumu_startup_ad_record 记着 ad_show_times，不清它弹窗只弹一次，
+    #     会让人把「已经弹过了」误判成「改动生效了」。
+    PREFS=/data/data/app.lawnchair/shared_prefs/com.android.launcher3.prefs.xml
+    if [ -f "$PREFS" ]; then
+        sed -i '/mumu_startup_ad_record/d' "$PREFS" 2>/dev/null
+        log "startup ad record cleared"
+    fi
 
     # 2. 禁用桌面广告块
     for c in $WIDGETS; do
@@ -179,8 +257,11 @@ do_revert() {
     log "acc restored"
 
     # 搜索栏 prop 只能重启模拟器恢复
-    setprop nemud.player_engine "" 2>/dev/null
-    log "player_engine cleared"
+    ORIG_FCHANNEL=$(cat "$ORIG_FCHANNEL_STASH" 2>/dev/null)
+    [ -z "$ORIG_FCHANNEL" ] && ORIG_FCHANNEL=nochannel-mumu12
+    setprop "$AD_ENGINE_PROP" "" 2>/dev/null
+    setprop "$AD_FCHANNEL_PROP" "$ORIG_FCHANNEL" 2>/dev/null
+    log "$AD_ENGINE_PROP cleared, $AD_FCHANNEL_PROP -> $ORIG_FCHANNEL"
 
     am force-stop app.lawnchair
     sleep 1
@@ -191,6 +272,12 @@ do_revert() {
 
 # ------------------------------------------------------------
 do_status() {
+    echo "--- 启动广告开关（Lawnchair 自绘弹窗 / 搜索栏轮播）---"
+    e=$(getprop "$AD_ENGINE_PROP" 2>/dev/null)
+    f=$(getprop "$AD_FCHANNEL_PROP" 2>/dev/null)
+    echo "  $AD_ENGINE_PROP = ${e:-（空）}$([ "$e" = "$AD_ENGINE_VALUE" ] && echo '  ✓')"
+    echo "  $AD_FCHANNEL_PROP = ${f:-（空）}$([ "$f" = "$AD_FCHANNEL_VALUE" ] && echo '  ✓')"
+
     echo "--- 组件状态 ---"
     for c in $WIDGETS $RECEIVER; do
         short=$(basename "$c")
