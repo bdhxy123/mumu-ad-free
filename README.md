@@ -267,10 +267,60 @@ adb shell "chmod 755 /data/adb/mumu-ad-clean.sh /data/adb/service.d/99-mumu-ad-c
 重启后 `service.d` 会在开机完成 + 12 秒延迟后自动 `apply`。
 
 > 开机自愈这步是**必需的**，不是可选优化。`nemud.player_engine` / `nemud.player_fchannel` 都不持久（在 `/dev/props` 里），重启模拟器就回 ROM 默认值，桌面大图弹窗会回来。靠 `service.d` 每次开机重设。
+>
+> **怎么确认它真的部署上了**（我自己踩过）：`ls /data/adb/service.d/` 必须看得到 `99-mumu-ad-clean.sh`。
+> 我第一次部署时把它推成了 `/data/adb/99-mumu-ad-clean.sh`（少了 `service.d/` 这一层），
+> 而当时恰好有一个实验脚本在 `service.d` 里顺手 `setprop`，于是「重启后广告没了」——
+> 看起来生效，其实是一段临时脚本在顶。实验脚本一删，广告就回来了。
+> 判断依据只有两个：`service.d` 里有这个文件 + 日志里有 `[boot] applied via /data/adb/mumu-ad-clean.sh`。
 
 日志：`/data/local/tmp/mumu_ad_clean.log`
 
 > **本机的 `service.d` 会把脚本跑两遍**（实测日志每行出现两次）。`apply` 幂等，跑两遍不会坏，但会白 force-stop 两次桌面、多删一轮 widget。所以 `99-mumu-ad-clean.sh` 里用 `mkdir` 的原子性做了单实例锁，第二个实例打印 `another instance is running (lock held), skip` 后直接退出。锁在 `trap EXIT` 里释放，陈旧锁（pid 已不存在）会自动回收。
+
+---
+
+## 交给 AI 帮你跑（给不会用命令行的人）
+
+不打算自己敲命令的话，可以把仓库地址直接丢给 AI（Claude Code、Cursor、DSH 之类能开终端的都行），让它代劳。下面这段可以整段复制过去：
+
+```
+帮我装这个：https://github.com/bdhxy123/mumu-ad-free
+
+我的环境：MuMu 模拟器，版本 ___，安卓版本 ___（不确定就自己查）
+
+请按下面的顺序来，每一步做完先告诉我结果，别一口气跑完：
+1. 先只跑 status，让我看当前状态，什么都别改
+2. 确认 adb 能连上模拟器（adb devices 要有设备）
+3. 确认 adb shell id 是 uid=0(root)。如果只是 uid=2000(shell)，
+   先去 MuMu 设置里打开「Root 权限」，再重启模拟器，然后重来第 3 步
+4. 跑 apply，把完整输出贴给我
+5. 按 README 里「开机自动跑」那一节部署 service.d，
+   并确认 ls /data/adb/service.d/ 里能看到 99-mumu-ad-clean.sh
+6. 重启模拟器，等 3 分钟，然后截图桌面顶部给我看
+```
+
+**这套东西对 AI 的难度，实话实说：**
+
+| 环节 | AI 能不能自己搞定 |
+|---|---|
+| 找 MuMu 安装目录、连 adb | 能 |
+| 跑 apply / revert | 能 |
+| **在 MuMu 设置里打开 Root 开关** | **不能**，图形界面得你自己点 |
+| 判断「到底有没有广告」 | **容易翻车**，见下 |
+
+最后一条是重点。**"没看到广告"和"没有广告"是两回事**：
+广告要开机后 30 秒才出，之后每 30 秒换一条。任何在 20 秒内下的结论都是假的。
+所以要么让 AI 拍满 3 分钟取多帧，要么自己肉眼盯着看够 3 分钟。
+我在 `docs/实测记录.md` 里专门写了一节讲这个坑，可以叫 AI 先读那一节再动手。
+
+**别人装完一定能得到和我一样的效果吗**——不一定，取决于三件事：
+
+1. **MuMu 版本**。我只在 `6.8.11.0 / Android 15 (SDK 35)` 上验证过。`WOAPRO`、`yx1999` 是厂商内部值，换版本可能改。
+2. **root 方案**。我用的是 MuMu 自带 root。脚本依赖 `service.d` 开机自愈，这需要真 root（Magisk / KernelSU 的 `service.d`，或 MuMu 自带 root 的等价机制）。**发现 `service.d` 里放了脚本却没被执行过，说明这条链路不通**——判断方法是看日志里有没有 `[boot] applied via`。
+3. **有没有别的渠道包**。包名默认 `com.mumu.store`，渠道包不同要改脚本顶部 `PKG=`。
+
+装完先跑 `status`，输出里 `player_engine` 和 `player_fchannel` 不是 `WOAPRO` / `yx1999`，就说明没成功，别急着下结论。
 
 ---
 
