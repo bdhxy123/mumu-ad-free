@@ -74,6 +74,38 @@ if (-not (Test-Path -LiteralPath $BackupDir)) {
 }
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
+# ------------------------------------------------------------
+# MuMu 的用户数据目录也不总是 <APPDATA>\Netease\MuMuPlayer\data。
+# 实测 6.8.11.0 是 MuMuPlayer，但有些包叫 MuMu、MuMuNx，或者带渠道后缀。
+# 这里列出所有候选，用「谁下面真有 data\startupImage 或 data\ProgramAds」来判定，
+# 判定不出来再退回默认路径（让脚本照旧跑，只是可能 Skip）。
+# ------------------------------------------------------------
+function Resolve-MuMuDataDir {
+    $root = Join-Path $env:APPDATA 'Netease'
+    $cands = @()
+    if (Test-Path -LiteralPath $root) {
+        $cands = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName 'data' } |
+            Where-Object { Test-Path -LiteralPath $_ }
+    }
+    # 注意：上面管道只命中一个目录时 $cands 是 String 不是 Array，
+    # 直接 += 会变成字符串拼接（两个路径粘在一起），必须先 @() 包一次。
+    $cands = @($cands) + @(Join-Path $root 'MuMuPlayer\data')
+    foreach ($c in $cands) {
+        if ((Test-Path -LiteralPath (Join-Path $c 'startupImage')) -or
+            (Test-Path -LiteralPath (Join-Path $c 'ProgramAds'))) { return $c }
+    }
+    return $null
+}
+
+$DataDir = Resolve-MuMuDataDir
+if (-not $DataDir) {
+    $DataDir = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data'
+    Say "  [--] 没在 %APPDATA%\Netease 下认出 MuMu 数据目录，按默认路径试：$DataDir" DarkGray
+} else {
+    Say "  数据目录: $DataDir" DarkGray
+}
+
 # ============================================================
 # 管理模式：回滚
 # ============================================================
@@ -83,7 +115,7 @@ if ($Uninstall) {
     Say '============================================' Cyan
 
     Step '1/3  还原开屏广告索引'
-    $imgDir  = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\startupImage'
+    $imgDir  = Join-Path $DataDir 'startupImage'
     $imgJson = Join-Path $imgDir 'imageManager.json'
     $b = Get-ChildItem -LiteralPath $BackupDir -Filter 'imageManager-*.json.bak' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -94,7 +126,7 @@ if ($Uninstall) {
     } else { Skip '没有备份，跳过' }
 
     Step '2/3  还原推广弹窗配置'
-    $adsDir  = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\ProgramAds'
+    $adsDir  = Join-Path $DataDir 'ProgramAds'
     $adsJson = Join-Path $adsDir 'programAds.json'
     $b = Get-ChildItem -LiteralPath $BackupDir -Filter 'programAds-*.json.bak' -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -146,16 +178,50 @@ if (-not $installDir) {
 }
 Ok "安装目录: $installDir"
 
-$adbMgr = Join-Path $installDir 'nx_main\MuMuManager.exe'
-$adb    = Join-Path $installDir 'nx_main\adb.exe'
+# MuMu 不同版本 / 不同渠道包把 MuMuManager.exe 和 adb.exe 放在不同位置：
+#   6.x            → <安装目录>\nx_main\
+#   部分 12.x 渠道 → <安装目录>\nx_main\shell\
+#   还有一些装法把 adb 丢进 platform-tools\
+# 写死一个路径会导致别的版本上「找不到 adb，模拟器没开，桌面部分跳过」这种
+# 看起来像环境问题、实际是路径猜错的情况。所以逐个候选试，最后浅递归兜底。
+function Resolve-MuMuTool {
+    param([string]$Root, [string]$Name)
+    foreach ($rel in @('nx_main\shell', 'nx_main\platform-tools', 'nx_main', 'shell', 'platform-tools', '')) {
+        $p = if ($rel) { Join-Path (Join-Path $Root $rel) $Name } else { Join-Path $Root $Name }
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    # 兜底：浅递归找。跳过 nx_device\ —— 那里是模拟器内部的同名文件，不能用。
+    $hit = Get-ChildItem -LiteralPath $Root -Filter $Name -Recurse -Depth 3 -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\nx_device\\' } |
+        Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    return $null
+}
+
+$adbMgr = Resolve-MuMuTool -Root $installDir -Name 'MuMuManager.exe'
+$adb    = Resolve-MuMuTool -Root $installDir -Name 'adb.exe'
 $dev    = '127.0.0.1:16384'
+
+Say "  MuMuManager: $(if ($adbMgr) { $adbMgr } else { '没找到' })" DarkGray
+Say "  adb        : $(if ($adb) { $adb } else { '没找到' })" DarkGray
+
+if (-not $adb) {
+    Bad '没在这个安装目录下找到 adb.exe'
+    Say '   找过这几个位置：' DarkGray
+    foreach ($rel in @('nx_main\shell', 'nx_main\platform-tools', 'nx_main', 'shell', 'platform-tools', '根目录')) {
+        Say "     $installDir\$rel" DarkGray
+    }
+    Say '   如果 MuMu 装在别的盘或改过名，把上面这行安装目录贴到 Issue 里，我按你的结构补一条。' DarkGray
+    Read-Host '按回车退出'
+    exit 1
+}
 
 # ------------------------------------------------------------
 Step '1/6  清理开屏广告'
 # ------------------------------------------------------------
 # 开屏广告由 imageManager.json 索引 + 同目录的图片缓存组成。
 # 清成空数组并设只读，客户端写不进去就不会再挂横幅。
-$imgDir  = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\startupImage'
+$imgDir  = Join-Path $DataDir 'startupImage'
 $imgJson = Join-Path $imgDir 'imageManager.json'
 
 if (Test-Path -LiteralPath $imgDir) {
@@ -183,7 +249,7 @@ Step '2/6  清理右下角推广弹窗'
 # ------------------------------------------------------------
 # programAds.json 里存着广告图 URL。只清 JSON 不够——
 # 客户端下次联网会把图和内容一起拉回来，所以还要配合第 6 步的 hosts。
-$adsDir  = Join-Path $env:APPDATA 'Netease\MuMuPlayer\data\ProgramAds'
+$adsDir  = Join-Path $DataDir 'ProgramAds'
 $adsJson = Join-Path $adsDir 'programAds.json'
 
 if (Test-Path -LiteralPath $adsDir) {
@@ -223,6 +289,10 @@ if (Test-Path -LiteralPath $adb) {
 if (-not $connected) {
     Skip '模拟器没开，桌面部分跳过'
     Say '   开屏广告和推广弹窗已经处理好了，这两项不依赖模拟器。' DarkGray
+    if (-not $adbMgr) {
+        Say '   没找到 MuMuManager.exe，没法从这里帮你启动。' DarkGray
+        Say '   手动打开 MuMu 模拟器，等桌面出来后再跑一次本脚本即可。' DarkGray
+    } else {
     $ans = Read-Host '现在启动模拟器把桌面部分也处理掉？(y/n)'
     if ($ans -match '^[Yy]') {
         Say '启动中...'
@@ -238,6 +308,7 @@ if (-not $connected) {
             }
         }
         if ($connected) { Ok '连接成功' } else { Bad '等超时了，可能还在开机' }
+    }
     }
 }
 
